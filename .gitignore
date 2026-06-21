@@ -1,0 +1,19 @@
+# secrets / local config
+config.yaml
+.env
+*.local
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# macos
+.DS_Store
+
+# build / media scratch
+demo/*.mov
+demo/*.mp4

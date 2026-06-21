@@ -1,0 +1,8 @@
+# Core (Phase 1) — minimal. Demo runs with just these.
+PyYAML>=6.0
+requests>=2.31        # brain adapters (Ollama / OpenRouter HTTP)
+
+# Phase 2 — native macOS sensing (uncomment when wiring sensor.py):
+# pyobjc-framework-Cocoa>=10.0      # NSWorkspace focus events
+# pyobjc-framework-Quartz>=10.0     # CGWindowListCopyWindowInfo, idle time
+# pyobjc-framework-ApplicationServices>=10.0   # AXUIElement window titles

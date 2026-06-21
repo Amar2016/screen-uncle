@@ -1,0 +1,37 @@
+# Copy to config.yaml and edit. config.yaml is gitignored (may hold an API key).
+# Every field has a sane default — an empty config.yaml works fine.
+
+persona: uncle            # any file in personas/ (without .md)
+
+brain:
+  # provider: scripted | ollama | openrouter
+  #   scripted   = zero-dep fallback, replays persona example lines (always works)
+  #   ollama     = free, local, private  (needs: ollama serve + a pulled model)
+  #   openrouter = API, sharper wit      (needs: api_key)
+  provider: ollama
+  ollama_model: llama3.2
+  ollama_url: http://localhost:11434
+  openrouter_model: anthropic/claude-3.5-haiku
+  openrouter_api_key: ""        # or set env OPENROUTER_API_KEY
+  # If the chosen provider is unreachable, screen-uncle auto-falls-back to scripted
+  # so it never goes silent on a bare machine.
+
+voice:
+  provider: say             # say (macOS) | print (no audio, prints only) | eleven
+  eleven_api_key: ""        # or set env ELEVENLABS_API_KEY
+  eleven_voice_id: ""
+
+restraint:
+  global_cooldown_secs: 75      # min silence between any two lines
+  hourly_budget: 20             # max lines per rolling hour
+  base_threshold: 0.55          # event salience must clear this to speak
+  speak_penalty: 0.25           # threshold bump right after speaking (self-quiets)
+  penalty_halflife_secs: 240    # how fast that bump decays back down
+  norepeat_window: 8            # remember last N lines, reject near-duplicates
+
+privacy:
+  # Frontmost app bundle ids that blank all context (never sent to a brain).
+  blind_bundle_ids:
+    - com.apple.keychainaccess
+    - com.1password.1password
+    - com.agilebits.onepassword7
