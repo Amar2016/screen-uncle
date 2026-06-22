@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<!--
+  Screen Uncle — procedural character rig (Phase 3b).
+
+  Not a slideshow. A real-time animated presence built the way technical
+  animators build "alive" 2D characters: three independent layers stacked
+  every frame, everything reached through springs so motion lags + settles.
+
+    LAYER 1  idle base    breath (1:2 inhale:exhale) + weight sway + per-part
+                          noise. Runs forever. Nothing alive is ever still.
+    LAYER 2  reactive     gaze/head targets fed through a parent->child spring
+                          chain — eyes lead, head lags, body lags more.
+    LAYER 3  additive     blinks, expressions, arm gestures laid on TOP as
+                          weighted deltas that fade in/out and never clobber
+                          the base (so he keeps breathing mid-wave).
+
+  Behaviours, all driven by measured human numbers (see ENGINE constants):
+    - blinks: 70ms close / 20ms hold / 150ms open (2:1 open:close), log-normal
+      intervals by state, double-blinks, blink fires on big gaze shifts.
+    - eyes: smooth pursuit + microsaccades + saccadic snap on jumps, deadzone,
+      clamped pupil travel; eyes-lead-head with VOR counter-rotation so gaze
+      stays locked on the cursor while the head turns.
+    - head: yaw/pitch/roll springs with comfortable clamps; curiosity tilt.
+    - expressions: each emotion is a vector of face params, blended (not cut)
+      with eased onsets and left-biased asymmetry.
+    - arms: additive gesture poses (wave / point / shrug / think / beat).
+
+  Renderer is swappable: the window.uncle.{setState,say,lookAt,emote,gesture}
+  API is the seam. Drop in a rigged Rive .riv later behind the same API and the
+  Python side never changes.
+
+  States map 1:1 to event kinds:  idle | talk | dance | proud | disappointed
+-->
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: transparent;          /* window is transparent; never paint a bg */
+    overflow: hidden; -webkit-user-select: none; cursor: default;
+  }
+  #stage {
+    position: absolute; inset: 0;
+    display: flex; align-items: flex-end; justify-content: center;
+  }
+  .uncle { filter: drop-shadow(0 6px 10px rgba(0,0,0,0.28)); will-change: transform; }
+
+  .speech {
+    position: absolute; top: 4px; left: 50%;
+    transform: translateX(-50%) scale(0); transform-origin: bottom center;
+    max-width: 232px; padding: 10px 14px;
+    background: #fff; color: #1a1a1a; border-radius: 16px; border: 2px solid #2b2b2b;
+    font: 600 15px/1.25 -apple-system, "Segoe UI", sans-serif;
+    text-align: center; box-shadow: 0 6px 18px rgba(0,0,0,0.25);
+    transition: transform .2s cubic-bezier(.2,1.5,.4,1); pointer-events: none;
+  }
+  .speech::after {
+    content: ""; position: absolute; bottom: -9px; left: 50%;
+    transform: translateX(-50%); border: 8px solid transparent; border-top-color: #2b2b2b;
+  }
+  body.talking .speech { transform: translateX(-50%) scale(1); }
+</style>
+</head>
+<body class="state-idle">
+  <div id="stage">
+    <div style="position:relative;">
+      <div class="speech" id="speech">Beta, kaam karo.</div>
+      <!-- viewBox 200x260, rendered un-scaled, centred horizontally, bottom-aligned in
+           the 260x300 window:  left margin = (260-200)/2 = 30, top = 300-260 = 40.
+           Every animated part is a <g> the engine transforms; nothing is static. -->
+      <svg class="uncle" id="svg" width="200" height="260" viewBox="0 0 200 260"
+           xmlns="http://www.w3.org/2000/svg">
+        <g id="root">
+          <g id="body">
+            <!-- ARMS (behind torso at the shoulder, hands in front). Each arm is
+                 upper-arm group -> forearm group -> hand, so gestures can rotate
+                 at shoulder AND elbow. Pivots chosen at the joints. -->
+            <g id="armL">
+              <path d="M58 176 q-22 6 -30 34" stroke="#3b6e8f" stroke-width="20"
+                    fill="none" stroke-linecap="round"/>
+              <g id="forearmL">
+                <path d="M28 210 q-6 18 2 34" stroke="#3b6e8f" stroke-width="17"
+                      fill="none" stroke-linecap="round"/>
+                <circle id="handL" cx="30" cy="246" r="10" fill="#c98a5e"/>
+              </g>
+            </g>
+            <g id="armR">
+              <path d="M142 176 q22 6 30 34" stroke="#3b6e8f" stroke-width="20"
+                    fill="none" stroke-linecap="round"/>
+              <g id="forearmR">
+                <path d="M172 210 q6 18 -2 34" stroke="#3b6e8f" stroke-width="17"
+                      fill="none" stroke-linecap="round"/>
+                <circle id="handR" cx="170" cy="246" r="10" fill="#c98a5e"/>
+              </g>
+            </g>
+
+            <!-- shoulders / kurta -->
+            <path d="M34 260 Q34 178 100 178 Q166 178 166 260 Z" fill="#3b6e8f"/>
+            <path d="M88 178 L100 206 L112 178 Z" fill="#2c5570"/>
+            <circle cx="100" cy="196" r="3.5" fill="#e7d27a"/>
+            <circle cx="100" cy="210" r="3.5" fill="#e7d27a"/>
+            <!-- neck -->
+            <rect x="86" y="150" width="28" height="34" rx="10" fill="#c98a5e"/>
+
+            <!-- HEAD group: yaw=translateX, pitch=translateY, roll=rotate about the
+                 neck base (100,150). The engine writes one composite transform. -->
+            <g id="head">
+              <circle cx="52" cy="116" r="11" fill="#c98a5e"/>   <!-- ears -->
+              <circle cx="148" cy="116" r="11" fill="#c98a5e"/>
+              <ellipse cx="100" cy="112" rx="50" ry="54" fill="#d99c6e"/>  <!-- head -->
+              <path d="M52 94 Q60 56 100 56 Q140 56 148 94 Q120 76 100 78 Q80 76 52 94 Z"
+                    fill="#2b2b2b"/>                                          <!-- hair -->
+
+              <!-- eyebrows: engine sets translate(y) + rotate per state, left-biased -->
+              <g id="browL"><path d="M70 102 Q80 96 92 102" stroke="#2b2b2b"
+                    stroke-width="4" fill="none" stroke-linecap="round"/></g>
+              <g id="browR"><path d="M108 102 Q120 96 130 102" stroke="#2b2b2b"
+                    stroke-width="4" fill="none" stroke-linecap="round"/></g>
+
+              <!-- glasses -->
+              <circle cx="80" cy="116" r="13" fill="none" stroke="#1a1a1a" stroke-width="3"/>
+              <circle cx="120" cy="116" r="13" fill="none" stroke="#1a1a1a" stroke-width="3"/>
+              <line x1="93" y1="116" x2="107" y2="116" stroke="#1a1a1a" stroke-width="3"/>
+
+              <!-- eye whites + pupils (engine drives pupils toward cursor) -->
+              <circle cx="80" cy="116" r="7" fill="#fff"/>
+              <circle cx="120" cy="116" r="7" fill="#fff"/>
+              <g id="pupilL"><circle cx="80" cy="116" r="3.5" fill="#1a1a1a"/></g>
+              <g id="pupilR"><circle cx="120" cy="116" r="3.5" fill="#1a1a1a"/></g>
+
+              <!-- eyelids: upper lid scales down from the top to cover on blink;
+                   lower lid trails one frame. Skin-coloured so they read as lids. -->
+              <g id="lidL"><rect x="66" y="102" width="28" height="0" fill="#d99c6e"/></g>
+              <g id="lidR"><rect x="106" y="102" width="28" height="0" fill="#d99c6e"/></g>
+
+              <!-- nose -->
+              <path d="M100 122 L96 136 Q100 140 104 136 Z" fill="#c98a5e"/>
+              <!-- MOUTH: one path the engine re-shapes between frown<->neutral<->smile
+                   and opens for talk. Control points rebuilt every frame. -->
+              <path id="mouth" d="" fill="#7a3b2b" stroke="#7a3b2b"
+                    stroke-width="3" stroke-linejoin="round"/>
+              <!-- moustache sits over the top lip -->
+              <path id="stache" d="M76 130 Q100 121 124 130 Q100 140 76 130 Z" fill="#2b2b2b"/>
+            </g>
+          </g>
+        </g>
+      </svg>
+    </div>
+  </div>
+
+<script>
+"use strict";
+(function () {
+/* ============================ ENGINE ============================ */
+
+const SVG = document.getElementById('svg');
+const $ = id => document.getElementById(id);
+const clamp = (v,a,b) => v < a ? a : v > b ? b : v;
+const lerp  = (a,b,t) => a + (b-a)*t;
+
+/* --- easing (face work lives on cubic + a little Back overshoot) --- */
+const easeInOutCubic = t => t<0.5 ? 4*t*t*t : 1-Math.pow(-2*t+2,3)/2;
+const easeOutCubic   = t => 1-Math.pow(1-t,3);
+const easeOutBack    = t => { const c1=1.70158,c3=c1+1; return 1+c3*Math.pow(t-1,3)+c1*Math.pow(t-1,2); };
+
+/* --- cheap organic noise: summed sines at incommensurate freqs, per-part seed.
+       Not true Perlin but never visibly repeats in a session and costs nothing. --- */
+function noise(t, seed){
+  return ( Math.sin(t*0.7  + seed*1.3)
+         + Math.sin(t*1.7  + seed*2.7)*0.5
+         + Math.sin(t*0.31 + seed*5.1)*0.8 ) / 2.3;   // ~[-1,1]
+}
+
+/* --- spring: semi-implicit Euler. Tune in (omega, zeta), not (k,c).
+       omega = 2*pi*freqHz ;  zeta<1 underdamped (overshoot = alive). --- */
+function Spring(x, omega, zeta){ this.x=x; this.v=0; this.w=omega; this.z=zeta; }
+Spring.prototype.to = function(target, dt){
+  this.v += (-2*this.z*this.w*this.v + this.w*this.w*(target-this.x))*dt;
+  this.x += this.v*dt;
+  return this.x;
+};
+// presets from the research (settle ~ 4/(zeta*omega))
+const S = {
+  eyes:  () => new Spring(0, 38, 0.9),   // crisp pursuit
+  head:  () => new Spring(0, 18, 0.7),   // snappy-alive, slight overshoot
+  body:  () => new Spring(0, 11, 0.65),  // lags the head
+  arm:   () => new Spring(0, 14, 0.45),  // follow-through whip
+};
+
+/* ---- emotion = a vector of face params; states pick one, we blend toward it ----
+   browY: +down/-up px · browRot deg (inner-down = angry/sad) · lid 0..1 extra close
+   (negative = wider eyes) · mouthCurve -1 frown..+1 smile · mouthOpen 0..1 · tilt deg */
+const EMO = {
+  neutral:      { browY: 0, browRot: 0,  lid: 0,    mouthCurve: 0.05, mouthOpen:0,   tilt: 0  },
+  happy:        { browY:-3, browRot:-3,  lid: 0.18, mouthCurve: 0.9,  mouthOpen:0,   tilt: 1.5},
+  delighted:    { browY:-4, browRot:-5,  lid:-0.1,  mouthCurve: 1.0,  mouthOpen:0.3, tilt: 0  },
+  disappointed: { browY: 2, browRot: 13, lid: 0.12, mouthCurve:-0.8,  mouthOpen:0,   tilt:-1.5},
+  thinking:     { browY:-1, browRot: 6,  lid: 0.05, mouthCurve:-0.15, mouthOpen:0,   tilt: 6  },
+  surprised:    { browY:-6, browRot:-2,  lid:-0.35, mouthCurve: 0.0,  mouthOpen:0.5, tilt: 0  },
+};
+// state -> { emotion, optional auto-gesture, sway multiplier }
+const STATE = {
+  idle:         { emo:'neutral',      sway:1.0 },
+  talk:         { emo:'neutral',      sway:1.0, talk:true },
+  dance:        { emo:'delighted',    sway:2.4, gesture:'wave', loop:true },
+  proud:        { emo:'happy',        sway:1.1, gesture:'nod' },
+  disappointed: { emo:'disappointed', sway:0.7, gesture:'shrug' },
+};
+
+/* ============================ STATE ============================ */
+const t0 = performance.now();
+let last = t0;
+
+// reactive springs
+const eyeX = S.eyes(), eyeY = S.eyes();         // pupil offset, normalized -1..1
+const hYaw = S.head(), hPit = S.head(), hRol = S.head();
+const bYaw = S.body();
+// per-emotion param springs (so expressions blend, never cut)
+const face = {}; for (const k in EMO.neutral) face[k] = new Spring(EMO.neutral[k], 16, 0.8);
+
+let armOverride = null;             // test-only: pin arm joint angles (see __test.arms)
+let gaze = { x: 0, y: 0 };          // normalized gaze target -1..1 (centre = ahead)
+let lastGaze = { x: 0, y: 0 };
+let curState = 'idle';
+let curEmo = 'neutral';
+let swayMul = 1.0;
+
+/* ---------------- blink controller ---------------- */
+const blink = { v:0, active:false, phase:'idle', tEnd:0, dbl:false };
+let nextBlinkAt = t0 + 1200;
+const BLINK = { close:70, hold:20, open:150 };  // ms — 2:1 open:close
+function blinkRateMean(){                         // ms between blinks by state
+  if (curState === 'talk') return 2300;
+  if (curEmo === 'thinking' || curEmo === 'disappointed') return 6500;
+  return 4000;
+}
+function scheduleBlink(now){
+  // log-normal-ish: mean * e^(N(0,0.5)) approximated with summed uniforms
+  const u = (Math.random()+Math.random()+Math.random())/3 - 0.5; // ~N(0, .29)
+  nextBlinkAt = now + blinkRateMean() * Math.exp(u*1.4);
+}
+function startBlink(now, dbl){
+  blink.active = true; blink.phase='close';
+  blink.tEnd = now + BLINK.close; blink.dbl = dbl;
+}
+function stepBlink(now){
+  if (now >= nextBlinkAt && !blink.active){
+    startBlink(now, Math.random() < 0.12);        // 12% double-blink
+    scheduleBlink(now);
+  }
+  if (!blink.active) { blink.v += (0 - blink.v)*0.3; return; }
+  const seg = blink.phase, tLeft = blink.tEnd - now;
+  if (seg === 'close'){
+    blink.v = easeOutCubic(1 - clamp(tLeft/BLINK.close,0,1));   // fast close, ease-in feel
+    if (tLeft <= 0){ blink.phase='hold'; blink.tEnd = now+BLINK.hold; }
+  } else if (seg === 'hold'){
+    blink.v = 1;
+    if (tLeft <= 0){ blink.phase='open'; blink.tEnd = now+BLINK.open; }
+  } else if (seg === 'open'){
+    blink.v = easeInOutCubic(clamp(tLeft/BLINK.open,0,1));      // slow open
+    if (tLeft <= 0){
+      blink.active=false; blink.v=0; blink.phase='idle';
+      if (blink.dbl){ blink.dbl=false; setTimeout(()=>startBlink(performance.now(),false), 180+Math.random()*200); }
+    }
+  }
+}
+
+/* ---------------- gesture layer (additive, arm-masked) ---------------- */
+// pose = target rotations (deg) for shoulder/elbow of each arm + weight ramp.
+// calibrated by eye via __test.arms() + screenshots (joint angles in degrees)
+const GPOSE = {
+  rest:  { lU:0,  lF:0,   rU:0,    rF:0  },
+  wave:  { lU:0,  lF:0,   rU:-100, rF:15 },   // right arm up beside head; hand-rock live
+  point: { lU:0,  lF:0,   rU:-50,  rF:-5 },   // arm extended up-right
+  shrug: { lU:38, lF:-42, rU:-38,  rF:42 },   // both forearms up/out, palms up
+  think: { lU:0,  lF:0,   rU:-60,  rF:75 },   // hand up to chin/cheek
+  nod:   { lU:0,  lF:0,   rU:0,    rF:0  },   // nod is a head move, arms rest
+};
+const gest = {
+  name:'rest', w:0, target:0, t0:0, dur:0, loop:null,
+  lU:S.arm(), lF:S.arm(), rU:S.arm(), rF:S.arm(), w_s:new Spring(0,12,0.8)
+};
+function playGesture(name, ms, loop){
+  if (!GPOSE[name]) name='rest';
+  gest.name = name; gest.t0 = performance.now(); gest.dur = ms || 1800;
+  gest.target = name==='rest' ? 0 : 1;
+  if (loop !== undefined) gest.loop = loop;   // name to replay when this one ends
+}
+function stepGesture(now){
+  const p = GPOSE[gest.name] || GPOSE.rest;
+  // ramp weight in, hold, ramp out near the end
+  if (gest.name !== 'rest'){
+    const t = now - gest.t0;
+    if (t > gest.dur) playGesture('rest', 350);   // keeps gest.loop
+    else gest.target = 1;
+  } else if (gest.loop && now - gest.t0 > 900){
+    // sustained-lively states (e.g. dance) replay their gesture after a short beat
+    playGesture(gest.loop, 2600, gest.loop);
+  }
+  const w = gest.w_s.to(gest.target, DT);
+  gest.w = w;
+  // live flourish: wave hand-rock, beat handled by talk
+  let rF = p.rF;
+  if (gest.name==='wave') rF = p.rF + Math.sin((now-gest.t0)/140)*22;
+  gest.lU.to(p.lU, DT); gest.lF.to(p.lF, DT);
+  gest.rU.to(p.rU, DT); gest.rF.to(rF, DT);
+  return w;
+}
+
+/* ---------------- talk (mouth + beat gestures) ---------------- */
+const talk = { on:false, until:0, beatAt:0 };
+function startTalk(ms){ talk.on=true; talk.until=performance.now()+(ms||3500); }
+
+/* ============================ RENDER ============================ */
+let DT = 0.016;
+function tick(now){
+  DT = Math.min(0.033, (now - last)/1000); last = now;
+  const T = (now - t0)/1000;
+  stepBlink(now);
+
+  /* ----- LAYER 1: idle base ----- */
+  // breath: 1:2 inhale:exhale, ~4.3s cycle, drives chest scale + tiny head bob
+  const bp = (T/4.3) % 1, IN=0.33;
+  const bx = bp<IN ? bp/IN : 1-(bp-IN)/(1-IN);
+  const breath = 0.5 - 0.5*Math.cos(bx*Math.PI);            // 0..1, asymmetric
+  const breathScaleY = 1 + breath*0.018, breathScaleX = 1 + breath*0.010;
+  // weight sway: own slow period so it never syncs with breath
+  const sway = noise(T*0.45, 11) * 1.6 * swayMul;            // deg
+  const swayX = noise(T*0.5, 31) * 2.2 * swayMul;            // px
+  // per-part micro-noise (each its own seed -> nothing moves in lockstep)
+  const nHeadRol = noise(T*0.6, 3)*0.8, nHeadYaw = noise(T*0.55,7)*1.2, nHeadPit=noise(T*0.5,5)*0.6;
+
+  /* ----- LAYER 2: reactive gaze -> eyes lead, head lags, body lags more ----- */
+  // saccade detection: big gaze jump -> snap eyes + maybe a covering blink
+  const gd = Math.hypot(gaze.x-lastGaze.x, gaze.y-lastGaze.y);
+  if (gd > 0.45 && !blink.active && Math.random() < Math.min(0.6, gd)) startBlink(now,false);
+  lastGaze = { x:gaze.x, y:gaze.y };
+  // microsaccades: tiny restless jitter so eyes are never frozen
+  const micro = T*6.0;
+  const msx = (Math.sin(micro*2.1)+Math.sin(micro*3.7))*0.02;
+  const msy = (Math.sin(micro*1.7)+Math.sin(micro*2.9))*0.02;
+  // deadzone kills constant twitch near centre
+  const gxz = Math.abs(gaze.x)<0.04?0:gaze.x, gyz=Math.abs(gaze.y)<0.04?0:gaze.y;
+
+  // head turns only when gaze pushes past the eye comfort range
+  const yawTarget = (Math.abs(gxz)>0.35 ? Math.sign(gxz)*(Math.abs(gxz)-0.35)/0.65 : 0) * 22 + nHeadYaw;
+  const pitTarget = clamp(gyz,-1,1)*8 + nHeadPit + breath*0.6;
+  const rolTarget = face.tilt.x + sway + nHeadRol + gxz*3;   // lean head into the look + emotion tilt
+
+  const hy = hYaw.to(yawTarget, DT);
+  const hp = hPit.to(pitTarget, DT);
+  const hr = hRol.to(rolTarget, DT);
+
+  // VOR counter-rotation: pupils aim at target minus how far the head already turned,
+  // so net gaze stays locked on the cursor while the head swings.
+  const ex = eyeX.to(clamp(gxz - hy/22*0.5, -1, 1) + msx, DT);
+  const ey = eyeY.to(clamp(gyz - hp/8*0.4,  -1, 1) + msy, DT);
+
+  /* ----- LAYER 3: expression params (blended) ----- */
+  const tgt = EMO[curEmo] || EMO.neutral;
+  for (const k in tgt) face[k].to(tgt[k], DT);
+
+  /* ===== compose transforms ===== */
+  // root: weight sway (translate + slight rotate about feet)
+  $('root').setAttribute('transform', `translate(${swayX.toFixed(2)},0)`);
+  $('body').setAttribute('transform',
+    `translate(100,260) scale(${breathScaleX.toFixed(4)},${breathScaleY.toFixed(4)}) translate(-100,-260) rotate(${(sway*0.4).toFixed(2)},100,230)`);
+
+  // head: yaw=translateX, pitch=translateY (+nod from gesture), roll=rotate about neck base
+  let nod = 0;
+  if (gest.name==='nod'){ nod = -Math.abs(Math.sin((now-gest.t0)/180))*6*gest.w; }
+  $('head').setAttribute('transform',
+    `rotate(${hr.toFixed(2)},100,150) translate(${(hy).toFixed(2)},${(hp+nod).toFixed(2)})`);
+
+  // pupils (clamp travel inside the lens ~5px), parallax with head yaw for depth
+  const PX=5, PY=4;
+  setPupil('pupilL', 80,  ex*PX + hy*0.06, ey*PY);
+  setPupil('pupilR', 120, ex*PX + hy*0.06, ey*PY);
+
+  // eyebrows: browRot>0 = inner ends pulled DOWN toward the nose (stern/angry);
+  // <0 = inner ends up (friendly/raised). Left brow a touch stronger (asymmetry).
+  setBrow('browL', 81,  face.browY.x,        face.browRot.x*1.1  + noise(T*0.7,21)*1.2);
+  setBrow('browR', 119, face.browY.x*0.92,  -face.browRot.x*0.95 + noise(T*0.7,22)*1.2);
+
+  // eyelids: blink closes both; emotion 'lid' biases resting openness; lower lid trails
+  const lidUpper = clamp(blink.v + Math.max(0,face.lid.x), 0, 1);
+  const lidLower = clamp(blink.v*0.7, 0, 1);
+  setLid('lidL', 80, lidUpper, lidLower);
+  setLid('lidR', 120, lidUpper, lidLower);
+
+  // mouth: talk overrides with an open/close chatter on top of the emotion curve
+  let mo = face.mouthOpen.x, mc = face.mouthCurve.x;
+  if (talk.on){
+    if (now > talk.until){ talk.on=false; document.body.classList.remove('talking'); }
+    else { mo = 0.18 + 0.5*Math.abs(Math.sin((now-t0)/90)) * (0.6+0.4*Math.random()); }
+    // beat gesture: small periodic forearm flick while talking, if arms are at rest
+    if (gest.name==='rest' && now > talk.beatAt){ talk.beatAt = now + 600 + Math.random()*500; }
+  }
+  drawMouth(mc, mo);
+
+  /* ----- gestures ----- */
+  const gw = stepGesture(now);
+  // beat overlay during talk (additive, tiny) when no explicit gesture playing
+  let beatR = 0;
+  if (talk.on && gest.name==='rest') beatR = Math.sin((now-t0)/150)*6;
+  if (armOverride){
+    applyArm('armL','forearmL', 58,176, 28,210, armOverride.lU, armOverride.lF);
+    applyArm('armR','forearmR', 142,176,172,210, armOverride.rU, armOverride.rF);
+  } else {
+    applyArm('armL','forearmL', 58,176, 28,210, gest.lU.x*gw, gest.lF.x*gw);
+    applyArm('armR','forearmR', 142,176,172,210, (gest.rU.x*gw)+beatR, gest.rF.x*gw);
+  }
+
+  requestAnimationFrame(tick);
+}
+
+/* ---- part setters ---- */
+function setPupil(id, cx, dx, dy){ $(id).setAttribute('transform', `translate(${dx.toFixed(2)},${dy.toFixed(2)})`); }
+function setBrow(id, cx, dy, rot){ $(id).setAttribute('transform', `translate(0,${dy.toFixed(2)}) rotate(${rot.toFixed(2)},${cx},100)`); }
+function setLid(id, cx, upper, lower){
+  // upper lid: rect grows downward from y=102 to cover the eye (eye centre ~116, r~14)
+  const g = $(id), rect = g.firstElementChild;
+  rect.setAttribute('height', (upper*30).toFixed(2));
+}
+function drawMouth(curve, open){
+  // Two quadratic arcs sharing fixed corners (cx±half, y) → a closed lip shape.
+  // curve: -1 frown .. +1 smile. Smile pulls the CENTER below the corners (U).
+  // open: 0 → arcs coincide = a single curved lip line; >0 → arcs split into a lens.
+  const cx=100, y=144, half=20;
+  const mid = y + curve*8;            // +smile => center lower than corners => U shape
+  const o = Math.max(0, open)*10;
+  const topCtl = mid - o*0.35;        // upper lip rises a little when open
+  const botCtl = mid + o;             // lower lip drops with jaw
+  const d = `M${cx-half} ${y} Q${cx} ${topCtl.toFixed(1)} ${cx+half} ${y}`
+          + ` Q${cx} ${botCtl.toFixed(1)} ${cx-half} ${y} Z`;
+  $('mouth').setAttribute('d', d);
+  $('stache').setAttribute('opacity', open>0.3 ? 0.85 : 1);
+}
+function applyArm(armId, foreId, sx,sy, ex_,ey_, upperDeg, foreDeg){
+  $(armId).setAttribute('transform', `rotate(${upperDeg.toFixed(2)},${sx},${sy})`);
+  $(foreId).setAttribute('transform', `rotate(${foreDeg.toFixed(2)},${ex_},${ey_})`);
+}
+
+/* ============================ PUBLIC API ============================ */
+// Python drives these. Swapping to a Rive renderer later means re-implementing
+// just this object against the .riv state machine inputs — nothing else changes.
+const VALID = ['idle','talk','dance','proud','disappointed'];
+window.uncle = {
+  setState(state){
+    const s = VALID.includes(state) ? state : 'idle';
+    curState = s;
+    const def = STATE[s];
+    curEmo = def.emo; swayMul = def.sway;
+    document.body.className = 'state-'+s + (talk.on?' talking':'');
+    if (def.gesture) playGesture(def.gesture, def.loop?2600:1500, def.loop ? def.gesture : null);
+    else { gest.loop = null; playGesture('rest', 350); }
+    if (def.talk) startTalk(3500);
+  },
+  emote(name){ if (EMO[name]) curEmo = name; },          // direct expression override
+  gesture(name, ms){ playGesture(name, ms); },           // wave|point|shrug|think|nod
+  say(text, ms){
+    if (text) $('speech').textContent = text;
+    document.body.classList.add('talking');
+    startTalk(ms || 3500);
+  },
+  // window-space cursor (top-left origin) at ~20fps from Python; map -> normalized gaze.
+  // viewBox 200x260 is centred in the 260x300 window: left margin 30, top 40.
+  lookAt(wx, wy){
+    const vx = wx - 30, vy = wy - 40;       // -> viewBox coords
+    gaze.x = clamp((vx - 100)/110, -1.4, 1.4);
+    gaze.y = clamp((vy - 116)/110, -1.2, 1.2);
+  },
+  // --- test hooks (used by Playwright; harmless in prod) ---
+  __test: {
+    snapshot(){ return {
+      eyeX:eyeX.x.toFixed(3), eyeY:eyeY.x.toFixed(3),
+      headYaw:hYaw.x.toFixed(2), headRoll:hRol.x.toFixed(2),
+      blink:blink.v.toFixed(2), gestureW:gest.w.toFixed(2), gesture:gest.name,
+      mouthCurve:face.mouthCurve.x.toFixed(2), emo:curEmo
+    }; },
+    forceBlink(){ startBlink(performance.now(), false); },
+    arms(lU,lF,rU,rF){ armOverride = (lU==null) ? null : {lU,lF,rU,rF}; },  // calibration
+    bg(c){ document.body.style.background = c; }   // give screenshots a visible backdrop
+  }
+};
+
+drawMouth(EMO.neutral.mouthCurve, 0);
+requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
